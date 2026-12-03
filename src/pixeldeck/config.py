@@ -43,6 +43,11 @@ DEFAULTS: dict[str, Any] = {
     "assist": {"enabled": False, "url": "http://localhost:1234/v1", "model": "", "name": "",
                "tone": "keep it casual, like a quick message to a colleague", "allow_remote": False,
                "context": 65536},  # context LM Studio loads models with (Hermes needs at least 64K)
+    # GPU boxes on your network (DGX Sparks): hosts = SSH names shown in the strip's SPARKS view;
+    # model_url = their OpenAI-compatible server, used instead of LM Studio whenever it answers ("" = off);
+    # the server's key comes from the keychain (key_secret), never this file. view = what the strip shows.
+    "sparks": {"hosts": [], "model_url": "", "model": "", "key_secret": "spark-llm", "view": "claude",
+               "use": "auto"},  # use: auto (Spark when it answers, else LM Studio) | spark | local
     "releases": {"repo": "", "branch": "main", "env": []},
     "profile": {"name": "", "email": ""},  # asked for at first start (profile.py); empty name = not set yet
     # popups: open emails, tickets and PRs in a popup (f makes it full screen); False = full page.

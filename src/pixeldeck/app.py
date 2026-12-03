@@ -511,6 +511,9 @@ class Vitals(Widget):
         self.llm_loading: tuple[str, float] | None = None
         self.spotify = None  # sources.spotify.NowPlaying; None hides the block
         self.spotify_art: list[list[str | None]] | None = None
+        self.view = "claude"  # what the Claude block shows: "claude" or "sparks" (◀ ▶ or v switch)
+        self.spark_hosts: list[str] = []
+        self.sparks: list | None = None  # sources.sparks.SparkStat per host; None = not read yet
 
     def push(self, vitals) -> None:
         self.v = vitals
@@ -611,44 +614,17 @@ class Vitals(Widget):
             if self.repos.note:
                 right.append(Text(f"⚙ {self.repos.note}", Style(color=px.YELLOW)))
 
-        # claude: plan limits (from the status line) + token usage (from session logs)
+        # claude: plan limits + token usage, or (◀ ▶ / v) the Sparks
         claude_w = 46 if w >= 120 else 0
         claude: list[Text] = []
         if claude_w:
-            from .sources.claude import fmt_tokens, until
-
-            lab = Style(color=px.HOTPINK, bold=True)
-            lim = self.claude_limits
-            if lim and lim.windows:
-                for i, win in enumerate(lim.windows[:2]):
-                    t = Text(no_wrap=True)
-                    t.append("CLAUDE " if i == 0 else "       ", lab)
-                    t.append(f"{win.name:<3} ", Style(color=px.INK, bold=True))
-                    hot = win.pct >= self.warn_pct
-                    t.append_text(px.bar(win.pct, 12, [px.YELLOW, px.RED] if hot else px.GRADIENT))
-                    t.append(f" {win.pct:3.0f}%", Style(color=px.RED if hot else px.INK, bold=True))
-                    if win.resets:
-                        t.append(f" ↻{until(win.resets)}", Style(color=px.DIM))
-                    claude.append(t)
-                if lim.age > 3 * 3600:
-                    claude[-1].append(f" ·{int(lim.age // 3600)}h old", Style(color=px.YELLOW))
-            else:
-                t = Text(no_wrap=True)
-                t.append("CLAUDE ", lab)
-                t.append("limits off · s → CLAUDE" if not self.claude_wrapped else "limits: waiting for a session",
-                         Style(color=px.YELLOW))
-                claude += [t, Text()]
-            u = self.claude_usage
-            if u:
-                t = Text(no_wrap=True)
-                t.append("  TOK  ", Style(color=px.CYAN, bold=True))
-                t.append(f"5h {fmt_tokens(u.five_hour)}", Style(color=px.INK, bold=True))
-                t.append(f" · {u.msgs_5h} msgs", Style(color=px.DIM))
-                claude.append(t)
-                t = Text(no_wrap=True)
-                t.append(f"       today {fmt_tokens(u.today)} · 7d {fmt_tokens(u.week)}", Style(color=px.DIM))
-                t.append(f" · {fmt_tokens(u.output_week)} out", Style(color=px.DIM))
-                claude.append(t)
+            claude = self._sparks_block(claude_w) if self.view == "sparks" else self._claude_block()
+            if claude:  # the key that switches views, in the block's top-right corner
+                head = claude[0]
+                head.truncate(claude_w - 2, overflow="ellipsis", pad=True)
+                head.append(" ")
+                head.append("v", Style(color=px.VOID, bgcolor=px.PINK, bold=True,
+                                       meta={"@click": "app.spark_view"}))
 
         # llm: the local model behind reply suggestions
         llm_w = 32 if w >= 150 else 0
@@ -661,23 +637,49 @@ class Vitals(Widget):
             name = name.replace(" Instruct", "").replace(" 2512", "")
             head = Text(no_wrap=True)
             head.append("LLM ", lab)
+            assist = getattr(self.app, "assist", None)
+            bk = assist.backends() if assist else {}
+            if bk.get("spark_set"):  # a dot per server; the line under it is about the one in use
+                from .assist import backend_dots
+
+                head.append_text(backend_dots(bk))
+                if bk["use"] != "auto":
+                    head.append(f" ({bk['use']})", Style(color=px.DIM))  # pinned in Settings → Sparks
             if self.llm_loading:
                 what, since = self.llm_loading
-                head.append(f"◷ {what[:20]}", Style(color=px.YELLOW, bold=True))
-                state = Text(f"    loading… {time.monotonic() - since:.0f}s", Style(color=px.YELLOW))
+                if not bk.get("spark_set"):
+                    head.append(f"◷ {what[:20]}", Style(color=px.YELLOW, bold=True))
+                state = Text(f"    loading {what[:14]}… {time.monotonic() - since:.0f}s", Style(color=px.YELLOW))
+            elif bk.get("active") == "spark":
+                state = Text("    ", no_wrap=True)
+                if bk.get("warming") and assist.spark_inflight:
+                    state.append(f"warming up… {time.monotonic() - assist.spark_inflight:.0f}s",
+                                 Style(color=px.YELLOW))
+                elif st.get("spark") and st.get("up"):
+                    state.append(name[:18], Style(color=px.INK, bold=True))
+                    state.append(f" · {st.get('host') or '?'}", Style(color=px.DIM))
+                else:
+                    state.append(f"spark {bk.get('note') or 'not checked yet'}", Style(color=px.RED))
             elif not self.llm:
-                head.append("…", Style(color=px.DIM))
+                head.append("" if bk.get("spark_set") else "…", Style(color=px.DIM))
                 state = Text("")
             elif not st.get("up"):
-                head.append("✖ LM Studio off", Style(color=px.RED, bold=True))
-                state = Text("    start its server", Style(color=px.DIM))
+                if not bk.get("spark_set"):
+                    head.append("✖ LM Studio off", Style(color=px.RED, bold=True))
+                state = Text("    LM Studio off · start its server", Style(color=px.DIM))
             elif st.get("current_loaded"):
-                head.append(f"● {name[:24]}", Style(color=px.CYAN, bold=True))
-                bits = [entry.get("params") or "", str(entry.get("quant") or ""), f"{entry.get('size_gb', 0):.1f}G"]
-                state = Text("    " + " · ".join(b for b in bits if b), Style(color=px.DIM))
+                if bk.get("spark_set"):
+                    state = Text(no_wrap=True)
+                    state.append(f"    {name[:24]}", Style(color=px.INK, bold=True))
+                else:
+                    head.append(f"● {name[:24]}", Style(color=px.CYAN, bold=True))
+                    bits = [entry.get("params") or "", str(entry.get("quant") or ""), f"{entry.get('size_gb', 0):.1f}G"]
+                    state = Text("    " + " · ".join(b for b in bits if b), Style(color=px.DIM))
             else:
-                head.append(f"○ {name[:24]}", Style(color=px.YELLOW, bold=True))
-                state = Text("    not loaded · l to load", Style(color=px.YELLOW))
+                if not bk.get("spark_set"):
+                    head.append(f"○ {name[:24]}", Style(color=px.YELLOW, bold=True))
+                state = Text(f"    {name[:14] + ' ' if bk.get('spark_set') else ''}not loaded · l to load",
+                             Style(color=px.YELLOW))
             llm += [head, state]
             info = Text(no_wrap=True)
             info.append("    replies ", Style(color=px.DIM))
@@ -688,7 +690,12 @@ class Vitals(Widget):
             if others:
                 info.append(f" · +{len(others)} loaded", Style(color=px.YELLOW))
             llm.append(info)
-            llm.append(Text("    l pick / load model", Style(color=px.DIM)))
+            if st.get("spark_note") and bk.get("active") == "local":  # set up but not in use: say why, quietly
+                why = "off-net" if st["spark_note"] == "not reachable" else st["spark_note"]
+                llm.append(Text(f"    spark {why} · LM Studio", Style(color=px.DIM)))
+            else:
+                llm.append(Text("    l models" if bk.get("spark_set") else "    l pick / load model",
+                                Style(color=px.DIM)))
 
         # spotify: what's playing. It outranks the LLM panel and the sparklines when space is short.
         spot_w = 46 if self.spotify is not None else 0
@@ -726,6 +733,135 @@ class Vitals(Widget):
             line.truncate(w, overflow="ellipsis")
             out_lines.append(line)
         return Text("\n", no_wrap=True).join(out_lines)
+
+    def _title(self, name: str) -> Text:
+        """◀CLAUDE▶ / ◀SPARKS▶: the arrows (or v) switch the block between the two."""
+        lab = Style(color=px.HOTPINK, bold=True)
+        arrow = Style(color=px.CYAN, bold=True, meta={"@click": "app.spark_view"})
+        t = Text(no_wrap=True)
+        t.append("◀", arrow)
+        t.append(name, lab)
+        t.append("▶", arrow)
+        t.append(" ")
+        return t
+
+    def _claude_block(self) -> list[Text]:
+        """Plan limits (from the status line) + token usage (from session logs)."""
+        from .sources.claude import fmt_tokens, until
+
+        out: list[Text] = []
+        lim = self.claude_limits
+        if lim and lim.windows:
+            for i, win in enumerate(lim.windows[:2]):
+                t = self._title("CLAUDE") if i == 0 else Text(" " * 9, no_wrap=True)
+                t.append(f"{win.name:<3} ", Style(color=px.INK, bold=True))
+                hot = win.pct >= self.warn_pct
+                t.append_text(px.bar(win.pct, 10, [px.YELLOW, px.RED] if hot else px.GRADIENT))
+                t.append(f" {win.pct:3.0f}%", Style(color=px.RED if hot else px.INK, bold=True))
+                if win.resets:
+                    t.append(f" ↻{until(win.resets)}", Style(color=px.DIM))
+                out.append(t)
+            if lim.age > 3 * 3600:
+                out[-1].append(f" ·{int(lim.age // 3600)}h old", Style(color=px.YELLOW))
+        else:
+            t = self._title("CLAUDE")
+            t.append("limits off · s → CLAUDE" if not self.claude_wrapped else "limits: waiting for a session",
+                     Style(color=px.YELLOW))
+            out += [t, Text()]
+        u = self.claude_usage
+        if u:
+            t = Text(no_wrap=True)
+            t.append("  TOK    ", Style(color=px.CYAN, bold=True))
+            t.append(f"5h {fmt_tokens(u.five_hour)}", Style(color=px.INK, bold=True))
+            t.append(f" · {u.msgs_5h} msgs", Style(color=px.DIM))
+            out.append(t)
+            t = Text(no_wrap=True)
+            t.append(f"         today {fmt_tokens(u.today)} · 7d {fmt_tokens(u.week)}", Style(color=px.DIM))
+            t.append(f" · {fmt_tokens(u.output_week)} out", Style(color=px.DIM))
+            out.append(t)
+        return out
+
+    def _sparks_block(self, width: int) -> list[Text]:
+        """Per Spark: GPU load, temperature and power, unified memory, what's running. Off the network
+        that has them it's one quiet line, not an error."""
+        dim, ink = Style(color=px.DIM), Style(color=px.INK, bold=True)
+        head = self._title("SPARKS")
+        stats = self.sparks or []
+        ok = [s for s in stats if s.state == "ok"]
+        if stats:
+            head.append(f"{len(ok)}/{len(stats)} up", Style(color=px.CYAN if ok else px.DIM, bold=bool(ok)))
+        assist = getattr(self.app, "assist", None)
+        bk = assist.backends() if assist else {}
+        if bk.get("spark_set"):  # the model server's dot, same as the LLM block's (bright = in use)
+            from .assist import dot
+
+            glyph, color = dot(bk.get("spark"), bk.get("warming"))
+            head.append(" · LLM ", dim)
+            head.append(f"{glyph} ", Style(color=color, bold=True))
+            in_use = bk.get("active") == "spark"
+            if bk.get("spark"):
+                head.append(assist.spark_model or "?", Style(color=px.INK if in_use else px.DIM, bold=in_use))
+            else:
+                head.append("off-net" if bk.get("note") in ("not reachable", "") else bk.get("note") or "?",
+                            Style(color=px.RED if in_use else px.DIM))
+        out = [head]
+        if not self.spark_hosts:
+            out.append(Text("no hosts yet · s → Sparks to add their SSH names", dim))
+            return out
+        if self.sparks is None:
+            out.append(Text(f"◷ reading {', '.join(self.spark_hosts)}…", dim))
+            return out
+        if all(s.state == "down" for s in stats):
+            out.append(Text("○ not on the network that has them", dim))
+            return out
+        nw = min(max(len(s.host) for s in stats), 8) + 1
+        for s in stats[:2]:  # two rows' worth; more hosts are counted on the last line
+            t = Text(no_wrap=True)
+            t.append(f"{s.host[:nw - 1]:<{nw}}", ink if s.state == "ok" else dim)
+            if s.state == "ok":
+                if s.util is not None:
+                    t.append("GPU ", Style(color=px.CYAN, bold=True))
+                    t.append_text(px.bar(s.util, 5))
+                    t.append(f"{s.util:3.0f}%", ink)
+                else:
+                    t.append("GPU  n/a ", dim)
+                hot = (s.temp or 0) >= 80
+                t.append(f" {s.temp:.0f}°" if s.temp is not None else "  -°", Style(color=px.RED if hot else px.INK))
+                t.append(f" {s.power:.0f}W" if s.power is not None else "", Style(color=px.DIM))
+                if s.mem_total:
+                    pct = (s.mem_used or 0) / s.mem_total * 100
+                    t.append(" MEM ", Style(color=px.CYAN, bold=True))
+                    t.append_text(px.bar(pct, 3, [px.YELLOW, px.RED] if pct >= 92 else px.GRADIENT))
+                    gib = 1024 ** 3
+                    t.append(f" {(s.mem_used or 0) / gib:.0f}/{s.mem_total / gib:.0f}G", Style(color=px.DIM))
+            elif s.state == "check":
+                t.append("⚠ Tailscale SSH sign-in needed", Style(color=px.YELLOW, bold=True))
+            elif s.state == "down":
+                t.append("○ not reachable", dim)
+            elif s.state == "wait":
+                t.append("◷ reading…", dim)
+            else:
+                t.append(f"✖ {s.note}", Style(color=px.RED))
+            out.append(t)
+        # what's running: each box gets an equal share of one line (unhealthy containers in red)
+        run = Text(no_wrap=True)
+        run.append("▣", Style(color=px.CYAN))
+        shown = ok[:2]
+        more = f" +{len(stats) - 2}" if len(stats) > 2 else ""
+        share = (width - 2 - len(more)) // max(len(shown), 1)
+        for s in shown:
+            part = Text(no_wrap=True)
+            part.append(f" {s.host[:8]} ", dim)
+            part.append(f"{len(s.containers)}" if s.containers else "idle", Style(color=px.CYAN, bold=True))
+            for j, c in enumerate(s.containers):
+                part.append(":" if j == 0 else ",", dim)
+                part.append(c[:20], Style(color=px.RED if c in s.unhealthy else px.INK))
+            part.truncate(share, overflow="ellipsis", pad=True)
+            run.append_text(part)
+        run.append(more, dim)
+        if ok and len(out) < 4:
+            out.append(run)
+        return out
 
     NOTE = ["....hhh.", "....h.hh", "....h...", "....h...", "..hhh...", ".hhhh...", ".hhh....", "........"]
 
@@ -860,6 +996,7 @@ class Dashboard(Screen):
         Binding("plus", "app.add_task", "Task"),
         Binding("p", "app.spotify('playpause')", "Play"),
         Binding("n", "app.spotify_page", "Now playing"),
+        Binding("v", "app.spark_view", "Claude/Sparks", show=False),  # hinted in the strip itself
         *[Binding(str(n), f"app.jump({n})", show=False) for n in range(1, 10)],
         Binding("0", "app.jump(0)", show=False),
     ]
@@ -947,7 +1084,9 @@ class PixelDeck(App):
         self.spotify = Spotify(self.cfg["spotify"]) if self.cfg["spotify"].get("enabled") and installed() else None
         from .assist import Assist
 
-        self.assist = Assist(self.cfg.get("assist", {}))
+        old_assist = getattr(self, "assist", None)
+        self.assist = Assist(self.cfg.get("assist", {}), self.cfg.get("sparks", {}))
+        self.assist.adopt(old_assist)  # a reload keeps knowing whether the Spark answers
         if self.outlook:  # your company domain, so external emails stay professional
             try:
                 accts = self.outlook._msal().get_accounts()
@@ -1017,6 +1156,10 @@ class PixelDeck(App):
         self._schedule("deploys", 5, self._deploy_watch)
         self._schedule("claude", 15, self._claude)
         self._schedule("llm", 10, self._llm)
+        self._schedule("sparkprobe", 60, self._spark_probe)  # is the Spark's model server reachable?
+        # again once startup has settled: a busy first second can make the 1 s check miss a server that's up
+        self.set_timer(8, lambda: self._run("sparkprobe"))
+        self._schedule("sparks", 20, self._sparks)  # SSH stats, only while the SPARKS view shows
         self._schedule("agent", 10, self._agent)
         self._schedule("spotify", 2, self._spotify)
         self.set_interval(20, self._write_snapshot)
@@ -1282,11 +1425,82 @@ class PixelDeck(App):
     def _llm_tick(self) -> None:
         vitals = self.query_one(Vitals)
         vitals.llm_loading = self.llm_loading
-        if self.llm_loading:
-            vitals.refresh()  # keep the load timer moving
+        if self.llm_loading or self.assist.warming or getattr(self, "_was_warming", False):
+            vitals.refresh()  # keep the load / warm-up timer moving (and clear it once done)
+        self._was_warming = self.assist.warming
 
     def refresh_llm(self) -> None:
         self._run("llm")
+
+    # sparks -----------------------------------------------------------------------
+
+    async def _spark_probe(self) -> None:
+        """Every minute: does the Spark's model server answer? Joining or leaving its network switches
+        replies and Ask between it and LM Studio within a minute, with no restart and no toasts."""
+        a = self.assist
+        if not a.spark_url:
+            return
+        was = (a.spark_up, a.spark_note)
+        try:
+            await a.probe_spark()
+        except Exception as exc:  # never let a probe take the app down
+            a.mark_spark_down(type(exc).__name__)
+        self.query_one(Vitals).refresh()  # its dots read the new state
+        if (a.spark_up, a.spark_note) != was:
+            self._run("llm")
+
+    async def _sparks(self) -> None:
+        """SSH stats for the SPARKS view. Does nothing while the block shows Claude."""
+        from .sources.sparks import SparkStat, poll
+
+        cfg = self.cfg.get("sparks", {})
+        vitals = self.query_one(Vitals)
+        vitals.view = "sparks" if cfg.get("view") == "sparks" else "claude"
+        hosts = [str(h).strip() for h in cfg.get("hosts") or [] if str(h).strip()]
+        if hosts != vitals.spark_hosts:
+            vitals.spark_hosts, vitals.sparks = hosts, None
+        if vitals.view != "sparks" or not hosts:
+            vitals.refresh()
+            return
+        last = {s.host: s for s in vitals.sparks or []}
+
+        async def one(h: str) -> SparkStat:
+            prev = last.get(h)
+            if prev and prev.state == "check" and time.time() - prev.at < 120:
+                return prev  # waiting on a browser sign-in: don't open a new check every 20 s
+            return await poll(h)
+
+        stats = list(await asyncio.gather(*(one(h) for h in hosts)))
+        toasted = self.__dict__.setdefault("_spark_check_toasted", set())
+        for st in stats:
+            if st.state == "check" and st.host not in toasted:
+                toasted.add(st.host)
+                self.notify(f"{st.host}: sign in at {st.check_url}" if st.check_url
+                            else f"{st.host}: Tailscale SSH wants a sign-in check", title="⚠ TAILSCALE SSH",
+                            severity="warning", timeout=30, markup=False)
+        if self.cfg.get("sparks", {}).get("view") == "sparks":  # still showing them
+            vitals.sparks = stats
+            vitals.refresh()
+
+    def action_spark_view(self) -> None:
+        """◀ ▶ (or v): switch the Claude block between Claude usage and the Sparks. Remembered in config."""
+        from .config import set_value
+
+        sp = self.cfg.setdefault("sparks", {})
+        view = "claude" if sp.get("view") == "sparks" else "sparks"
+        sp["view"] = view
+        try:
+            set_value("sparks.view", view)
+            self._cfg_mtime = self._config_mtime()  # our own write: no "config changed" re-sync
+        except Exception:
+            pass  # still switch for this run
+        vitals = self.query_one(Vitals)
+        vitals.view = view
+        vitals.refresh()
+        if vitals.size.width < 121:
+            self.notify("the strip is too narrow to show it; widen the window", timeout=3)
+        if view == "sparks":
+            self._run("sparks")
 
     def action_ask(self, mode: str | None = None) -> None:
         """? : chat with the local model (searches every connected source) or your agent (Hermes).

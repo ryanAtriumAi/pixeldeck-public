@@ -77,6 +77,20 @@ enabled = true         # now playing in the SYSTEM strip (needs the Spotify app;
 [ask]
 default = "model"     # what ? opens with: "model" (local, read-only search) or "agent" (Hermes); ctrl+t switches
 
+# GPU boxes on your network, e.g. NVIDIA DGX Sparks. ◀ ▶ (or v) on the strip's Claude block switches it to
+# their GPU load, memory, temperature, power and containers (read over `ssh <host>`, read-only). With
+# model_url set, reply suggestions and Ask use that server whenever it answers and fall back to LM Studio
+# on this Mac when it doesn't (off its network, say). Its API key goes in the keychain:
+#   pixeldeck secret spark-llm
+# [sparks]
+# hosts = ["spark-1", "spark-2"]
+# model_url = "http://spark-1:8000/v1"   # OpenAI-compatible (vLLM); "" = LM Studio only
+# model = ""                             # "" = the first model it serves
+# key_secret = "spark-llm"
+# view = "claude"                        # what the block shows: "claude" or "sparks" (◀ ▶ remembers it)
+# use = "auto"                           # replies and Ask: "auto" (the Spark when it answers, else LM Studio),
+#                                        # "spark" (always; says so when it's down) or "local" (LM Studio only)
+
 [update]
 auto = false           # true = pull + restart on its own when the git remote has new commits
 check_minutes = 15     # local source edits always hot-reload

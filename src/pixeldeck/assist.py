@@ -3,6 +3,10 @@
 Your tone comes from things you've actually written: recent Slack messages and sent emails.
 They're boiled down to a few style notes plus a handful of real examples, kept privately in
 ~/.config/pixeldeck/assist-style.json, and only ever sent to the configured local server.
+
+With `[sparks] model_url` set, a model server on your own GPU box (vLLM on a DGX Spark, say) takes
+over whenever it answers; LM Studio on this Mac is the fallback. Whether it answers is checked
+cheaply (a 1 s TCP connect, then /models) and cached, so leaving that network costs nothing.
 """
 
 from __future__ import annotations
@@ -17,10 +21,49 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .config import CONFIG_DIR, get_value
+from .config import CONFIG_DIR, get_secret
 
 STYLE_PATH = CONFIG_DIR / "assist-style.json"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+SPARK_FAILS = (httpx.ConnectError, httpx.ConnectTimeout)  # unreachable: fall back to LM Studio for this call
+USES = ("auto", "spark", "local")  # [sparks] use: Spark when it answers / always the Spark / always LM Studio
+
+
+class SparkDown(RuntimeError):
+    """use = "spark" and the Spark's model server isn't answering: say so instead of using LM Studio."""
+
+
+def dot(online: bool | None, warming: bool = False) -> tuple[str, str]:
+    """One status dot, coloured from the live palette: green online, amber warming up, red offline,
+    dim when not checked yet or not set up."""
+    from . import pixel as px
+
+    if warming:
+        return "●", px.YELLOW
+    if online:
+        return "●", px.GREEN
+    return ("○", px.RED) if online is False else ("○", px.DIM)
+
+
+def backend_dots(b: dict, gap: str = "  "):
+    """`● SPARK  ○ LOCAL`: a dot per model server, the one in use bright and bold, the other dim.
+    Reads Assist.backends() only, so drawing it never touches the network."""
+    from rich.style import Style
+    from rich.text import Text
+
+    from . import pixel as px
+
+    t = Text(no_wrap=True)
+    for i, key in enumerate(("spark", "local")):
+        if key == "spark" and not b.get("spark_set"):
+            continue
+        glyph, color = dot(b.get(key), warming=key == "spark" and b.get("warming"))
+        if t.plain:
+            t.append(gap)
+        t.append(glyph + " ", Style(color=color, bold=True))
+        on = b.get("active") == key
+        t.append(key.upper(), Style(color=px.INK if on else px.DIM, bold=on, underline=on))
+    return t
 
 
 def is_local(url: str) -> bool:
@@ -98,30 +141,166 @@ async def gather_samples(app) -> tuple[list[str], list[str]]:
 
 
 class Assist:
-    def __init__(self, cfg: dict) -> None:
+    def __init__(self, cfg: dict, sparks: dict | None = None) -> None:
         self.cfg = cfg
-        self.url = (cfg.get("url") or "http://localhost:1234/v1").rstrip("/")
-        self.model = cfg.get("model") or ""
+        self.lm_url = (cfg.get("url") or "http://localhost:1234/v1").rstrip("/")
+        self.model = cfg.get("model") or ""  # the LM Studio model (the Spark's is spark_model)
         self.style = Style.load()
         self.identity: dict[str, str] = {}  # name / domain filled in from your accounts
         self.last_ms: float | None = None
         self.last_error: str | None = None
+        sparks = sparks or {}
+        self.spark_url = str(sparks.get("model_url") or "").strip().rstrip("/")
+        self.spark_cfg_model = str(sparks.get("model") or "").strip()
+        self.spark_key_name = str(sparks.get("key_secret") or "spark-llm")
+        self.spark_up: bool | None = None  # None = not checked yet
+        self.spark_note = ""  # why it isn't in use: "not reachable", "key rejected"…
+        self.spark_models: list[dict] = []  # [{"id", "ctx"}] from its /models
+        self.spark_checked = 0.0
+        use = str(sparks.get("use") or "auto").lower()
+        self.use = use if use in USES else "auto"
+        self.lm_up: bool | None = None  # LM Studio answering, from the last status() (the dots read it)
+        self.spark_warm = False  # a Spark call has finished in this run (its first one after a start is slow)
+        self.spark_inflight: float | None = None  # when the current Spark call started
+        self._key: str | None = None
+        self._key_read = False
+        self._probe_lock: asyncio.Lock | None = None
 
     @property
     def enabled(self) -> bool:
         return bool(self.cfg.get("enabled"))
 
+    # which server ---------------------------------------------------------------
+
+    @property
+    def on_spark(self) -> bool:
+        """Calls go to the Spark: it's set up, answering, and `use` isn't "local"."""
+        return bool(self.spark_url) and self.use != "local" and self.spark_up is True
+
+    @property
+    def warming(self) -> bool:
+        """A Spark call has been out a few seconds and none has finished yet: the server is warming up."""
+        return (not self.spark_warm and self.spark_inflight is not None
+                and time.monotonic() - self.spark_inflight > 2)
+
+    def backends(self) -> dict:
+        """What the status dots show. Cached state only: never touches the network."""
+        return {"use": self.use, "active": "spark" if self.use == "spark" or self.on_spark else "local",
+                "spark_set": bool(self.spark_url), "spark": self.spark_up, "local": self.lm_up,
+                "warming": self.warming, "note": self.spark_note}
+
+    @property
+    def url(self) -> str:
+        """Where calls go right now: the Spark while it answers, else LM Studio."""
+        return self.spark_url if self.on_spark else self.lm_url
+
+    @property
+    def spark_model(self) -> str:
+        return self.spark_cfg_model or (self.spark_models[0]["id"] if self.spark_models else "")
+
+    @property
+    def spark_ctx(self) -> int:
+        m = next((m for m in self.spark_models if m["id"] == self.spark_model), None)
+        return int((m or {}).get("ctx") or 0)
+
+    def adopt(self, old: Assist | None) -> None:
+        """Keep what the last instance learned about the Spark (a config reload builds a new one)."""
+        if old is not None and old.spark_url == self.spark_url and old.spark_key_name == self.spark_key_name:
+            self.spark_up, self.spark_note, self.spark_models = old.spark_up, old.spark_note, old.spark_models
+            self.spark_checked, self.spark_warm = old.spark_checked, old.spark_warm
+            self._key, self._key_read = old._key, old._key_read
+        if old is not None and old.lm_url == self.lm_url:
+            self.lm_up = old.lm_up
+
+    async def _spark_key(self) -> str | None:
+        if not self._key_read:  # the keychain lookup is a subprocess: once per instance
+            self._key = await asyncio.to_thread(get_secret, self.spark_key_name)
+            self._key_read = True
+        return self._key
+
+    async def headers(self, spark: bool | None = None) -> dict[str, str]:
+        spark = self.on_spark if spark is None else spark
+        key = await self._spark_key() if spark else None
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
+    def mark_spark_down(self, note: str = "not reachable") -> None:
+        self.spark_up, self.spark_note, self.spark_checked = False, note, time.monotonic()
+
+    async def probe_spark(self) -> bool:
+        """Is the Spark's model server answering? A 1 s TCP connect first, so being off its network
+        costs a second at most; then /models with the key, which also names the served model."""
+        if not self.spark_url:
+            self.spark_up, self.spark_note = False, ""
+            return False
+        self._probe_lock = self._probe_lock or asyncio.Lock()
+        async with self._probe_lock:
+            from .sources.sparks import port_open
+
+            u = urlparse(self.spark_url)
+            port = u.port or (443 if u.scheme == "https" else 80)
+            if not u.hostname or not await port_open(u.hostname, port):
+                self.mark_spark_down("not reachable")
+                return False
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(4, connect=2)) as c:
+                    r = await c.get(f"{self.spark_url}/models", headers=await self.headers(spark=True))
+            except httpx.HTTPError:
+                self.mark_spark_down("not answering")  # port open, server not up (yet)
+                return False
+            if r.status_code in (401, 403):
+                self.mark_spark_down("key rejected" if await self._spark_key()
+                                     else f"needs its key: pixeldeck secret {self.spark_key_name}")
+                return False
+            if r.status_code >= 400:
+                self.mark_spark_down(f"HTTP {r.status_code}")
+                return False
+            try:
+                data = r.json().get("data", [])
+                self.spark_models = [{"id": m["id"], "ctx": int(m.get("max_model_len") or 0)}
+                                     for m in data if isinstance(m, dict) and m.get("id")]
+            except (ValueError, AttributeError, TypeError):
+                self.spark_models = []
+            if not self.spark_model:
+                self.mark_spark_down("serves no model")
+                return False
+            self.spark_up, self.spark_note, self.spark_checked = True, "", time.monotonic()
+            return True
+
+    async def route(self) -> bool:
+        """True when this call should go to the Spark. Checks once if nobody has yet. With use = "spark"
+        a Spark that isn't answering raises SparkDown (checked again if the last look is 15 s old)."""
+        if self.use == "spark" and not self.spark_url:
+            raise SparkDown("use is spark, but no Spark model server is set (Settings → Sparks)")
+        if not self.spark_url or self.use == "local":
+            return False
+        stale = self.spark_up is False and time.monotonic() - self.spark_checked > 15
+        if self.spark_up is None or (self.use == "spark" and stale):
+            await self.probe_spark()
+        if self.use == "spark" and not self.spark_up:
+            raise SparkDown(f"the Spark's model server is {self.spark_note or 'down'} "
+                            "(Settings → Sparks has use = spark, so LM Studio isn't used)")
+        return self.on_spark
+
     def allowed(self) -> bool:
-        return is_local(self.url) or bool(self.cfg.get("allow_remote"))
+        # The Spark is your own machine on your own network, so it doesn't need allow_remote;
+        # any other non-local server still does.
+        return self.on_spark or self.lm_allowed()
+
+    def lm_allowed(self) -> bool:
+        return is_local(self.lm_url) or bool(self.cfg.get("allow_remote"))
 
     async def models(self) -> list[str]:
+        if await self.route():
+            return [m["id"] for m in self.spark_models]
         async with httpx.AsyncClient(timeout=5) as c:
-            r = await c.get(f"{self.url}/models")
+            r = await c.get(f"{self.lm_url}/models")
         ids = [m["id"] for m in r.json().get("data", [])]
         return [i for i in ids if "embed" not in i and "parakeet" not in i and "whisper" not in i]
 
     async def pick_model(self) -> str:
         """With no model configured, prefer an instruct/chat model over whatever is listed first."""
+        if await self.route():
+            return self.spark_model
         ids = await self.models()
         for hint in ("instruct", "chat", "qwen", "llama", "mistral", "gemma"):
             for i in ids:
@@ -129,24 +308,54 @@ class Assist:
                     return i
         return ids[0] if ids else ""
 
-    async def chat(self, system: str, user: str, max_tokens: int = 60, temperature: float = 0.4) -> str:
-        if not self.allowed():
+    async def chat(self, system: str, user: str, max_tokens: int = 60, temperature: float = 0.4,
+                   think: bool = False) -> str:
+        """One answer. Only the model's `content` comes back, never its reasoning. On the Spark,
+        thinking is off unless asked for, so a short reply isn't eaten by it; if the Spark can't be
+        reached, the call goes to LM Studio instead."""
+        if await self.route():
+            try:
+                return await self._chat(True, system, user, max_tokens, temperature, think)
+            except SPARK_FAILS:
+                self.mark_spark_down()
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (401, 403):
+                    raise
+                self.mark_spark_down("key rejected")
+            if self.use == "spark":
+                raise SparkDown(f"the Spark's model server is {self.spark_note} (use = spark)")
+        if not self.lm_allowed():
             raise RuntimeError("assist server isn't local; allow_remote is off")
-        model = self.model or await self.pick_model()
+        return await self._chat(False, system, user, max_tokens, temperature, think)
+
+    async def _chat(self, spark: bool, system: str, user: str, max_tokens: int, temperature: float,
+                    think: bool) -> str:
+        model = self.spark_model if spark else (self.model or await self.pick_model())
+        body = {"model": model, "temperature": temperature, "max_tokens": max_tokens, "stream": False,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        if spark:
+            body["chat_template_kwargs"] = {"enable_thinking": think}
         t = time.perf_counter()
-        async with httpx.AsyncClient(timeout=60) as c:
-            r = await c.post(f"{self.url}/chat/completions", json={
-                "model": model, "temperature": temperature, "max_tokens": max_tokens, "stream": False,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            })
+        if spark:
+            self.spark_inflight = time.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=3 if spark else 5)) as c:
+                r = await c.post(f"{self.spark_url if spark else self.lm_url}/chat/completions", json=body,
+                                 headers=await self.headers(spark))
+        finally:
+            if spark:
+                self.spark_inflight = None
         r.raise_for_status()
+        if spark:
+            self.spark_warm = True
         self.last_ms = (time.perf_counter() - t) * 1000
         msg = r.json()["choices"][0]["message"]
-        text = msg.get("content") or ""
-        return re.sub(r"(?s)<think>.*?</think>", "", text).strip()  # reasoning models
+        text = msg.get("content") or ""  # reasoning_content / reasoning is never used
+        return re.sub(r"(?s)<think>.*?</think>", "", text).strip()  # reasoning models without a parser
 
     async def warm(self) -> None:
-        """Load the model in LM Studio now so the first real suggestion isn't a 6–14s wait."""
+        """Load the model in LM Studio now so the first real suggestion isn't a 6–14s wait.
+        (The Spark's server keeps its model loaded, so there it's only a ping.)"""
         try:
             await self.chat("Reply with OK.", "ping", max_tokens=2)
             self.last_error = None
@@ -157,8 +366,8 @@ class Assist:
 
     @property
     def api_root(self) -> str:
-        """http://localhost:1234/v1 → http://localhost:1234"""
-        return re.sub(r"/v\d+$", "", self.url)
+        """http://localhost:1234/v1 → http://localhost:1234 (always LM Studio: the Spark can't load models)"""
+        return re.sub(r"/v\d+$", "", self.lm_url)
 
     async def catalog(self) -> list[dict]:
         """Chat-capable models LM Studio has, with size and whether they're loaded."""
@@ -185,17 +394,30 @@ class Assist:
         return out
 
     async def status(self) -> dict:
-        """What the dashboard shows: is the server up, which model, is it loaded."""
+        """What the dashboard shows: which server, which model, is it loaded. Never raises."""
         try:
-            cat = await self.catalog()
+            cat, err = await self.catalog(), ""
+            self.lm_up = True
         except Exception as exc:
-            return {"up": False, "error": type(exc).__name__, "model": self.model}
+            cat, err = None, type(exc).__name__
+            self.lm_up = False
+        try:
+            spark = await self.route()
+        except SparkDown as exc:
+            return {"up": False, "spark": True, "model": self.spark_model, "error": str(exc),
+                    "host": urlparse(self.spark_url).hostname or ""}
+        if spark:
+            return {"up": True, "spark": True, "model": self.spark_model,
+                    "host": urlparse(self.spark_url).hostname or "", "current_loaded": True}
+        note = {"spark_note": self.spark_note} if self.spark_url and self.use == "auto" else {}
+        if cat is None:
+            return {"up": False, "error": err, "model": self.model, **note}
         current = self.model or await self.pick_model()
         entry = next((m for m in cat if m["key"] == current), None)
         return {
             "up": True, "model": current, "entry": entry,
             "loaded": [m for m in cat if m["instances"]],
-            "current_loaded": bool(entry and entry["instances"]),
+            "current_loaded": bool(entry and entry["instances"]), **note,
         }
 
     async def load(self, key: str) -> float:

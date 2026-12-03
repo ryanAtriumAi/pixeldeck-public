@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0 (2026-12-03)
+
+- **Sparks:** `◀ ▶` on the strip's Claude block (or `v`) switches it to your GPU boxes (DGX Sparks or
+  any Linux box over `ssh`): GPU load, temperature, power, unified memory and running containers, read
+  every 20 s over one shared SSH connection while the view shows. Off their network it's one quiet line;
+  a Tailscale SSH sign-in check shows in the row, with the link in a toast once. The view is remembered
+  (`[sparks] view`).
+- **Spark model server for replies and Ask:** with `[sparks] model_url` set, reply suggestions and `?`
+  Ask use that OpenAI-compatible server (vLLM) whenever it answers, with its API key from the keychain
+  (`pixeldeck secret spark-llm`), and fall back to LM Studio when it doesn't, within a minute and
+  without errors. Only the model's answer is used, never its reasoning; suggestions turn thinking off.
+  The LLM block and `l` say which server is in use.
+- **Pick the model server:** `[sparks] use` = `auto` (the Spark when it answers, else LM Studio),
+  `spark` (always the Spark; says so when it's down instead of using LM Studio) or `local` (LM Studio
+  only). Applies to the next call without a restart.
+- **Status dots** `● SPARK  ○ LOCAL` in the LLM block, `l`, Ask and Settings → Sparks: green online,
+  red offline, amber while the Spark warms up; the one in use is bright. Drawn from the last checks only.
+- Settings → Sparks: hosts, which server to use, model server, model, key name, and a CHECK panel with a
+  dot per box and per model server.
+
 ## 0.4.5 (2026-11-24)
 
 - **Calmer CHRISTMAS header:** the candy-cane logo no longer scrolls its stripes (it read as flashing); the

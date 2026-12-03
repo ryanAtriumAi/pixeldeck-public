@@ -5,7 +5,8 @@ GitHub (PRs and issues in the repos you monitor), Microsoft 365 mail and calenda
 Linear, plus `read` to open any hit in full. Every hit gets a short id (s3, m1…) that the
 answer cites and the chat screen links. Nothing here can send, change or delete anything.
 
-Everything goes only to the configured local server (the same one reply assist uses).
+Everything goes only to the configured local server (the same one reply assist uses): the Spark's
+model server while it answers ([sparks] model_url), else LM Studio on this Mac.
 """
 
 from __future__ import annotations
@@ -16,10 +17,11 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import TYPE_CHECKING, Callable
 
 import httpx
 
+from .assist import SPARK_FAILS
 from .sources.base import Item, ago, parse_time, run_json
 
 if TYPE_CHECKING:
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
 
 RESULT_CHARS = 2800  # one tool result, before older ones get trimmed to fit the context
 ANSWER_TOKENS = 1100
+THINK_TOKENS = 4096  # on the Spark the reasoning counts against max_tokens: room for it on top of the answer
 MAX_ROUNDS = 5  # tool rounds per question; the last round has to answer
 TILES = {  # dashboard tile key → what it holds
     "reviews": "PRs waiting for your review",
@@ -372,11 +375,17 @@ class AskSession:
         self.turns: list[Turn] = []
         self.ctx = 8192
         self.model = ""
+        self.spark = False  # which server this conversation is on (prepare() again when it changes)
 
     # model + context ---------------------------------------------------------------
 
     async def prepare(self) -> None:
         a = self.app.assist
+        self.spark = await a.route()
+        if self.spark:
+            self.model = a.spark_model
+            self.ctx = a.spark_ctx or 32768
+            return
         if not a.allowed():
             raise RuntimeError("the model server isn't local and assist.allow_remote is off")
         self.model = a.model or await a.pick_model()
@@ -409,8 +418,12 @@ class AskSession:
             "say what you searched."
         )
 
+    @property
+    def max_tokens(self) -> int:
+        return ANSWER_TOKENS + THINK_TOKENS if self.spark else ANSWER_TOKENS
+
     def _budget_chars(self) -> int:
-        return int((self.ctx - ANSWER_TOKENS - 150) * 3.0)
+        return int((self.ctx - self.max_tokens - 150) * 3.0)
 
     def _fit(self, messages: list[dict], tools: list[dict]) -> list[dict]:
         """Trim older tool results (then older turns) so the request fits the model's context."""
@@ -442,20 +455,36 @@ class AskSession:
 
     async def _complete(self, messages: list[dict], tools: list[dict] | None, emit: Event) -> tuple[str, list[dict]]:
         a = self.app.assist
+        if not self.spark:
+            return await self._stream(messages, tools, emit)
+        a.spark_inflight = time.monotonic()  # the strip's dot turns amber if the server is still warming up
+        try:
+            return await self._stream(messages, tools, emit)
+        finally:
+            a.spark_inflight = None
+
+    async def _stream(self, messages: list[dict], tools: list[dict] | None, emit: Event) -> tuple[str, list[dict]]:
+        a = self.app.assist
         body = {"model": self.model, "messages": [{"role": "system", "content": self.system()}, *messages],
-                "temperature": 0.2, "max_tokens": ANSWER_TOKENS, "stream": True, "reasoning_effort": "low"}
+                "temperature": 0.2, "max_tokens": self.max_tokens, "stream": True}
+        if not self.spark:
+            body["reasoning_effort"] = "low"  # the Spark thinks as it likes; only its content is shown
         if tools:
             body["tools"] = tools
         content, calls = "", {}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=5)) as c:
-            async with c.stream("POST", f"{a.url}/chat/completions", json=body) as r:
+        url = a.spark_url if self.spark else a.lm_url
+        async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=3 if self.spark else 5)) as c:
+            async with c.stream("POST", f"{url}/chat/completions", json=body,
+                                headers=await a.headers(self.spark)) as r:
                 if r.status_code >= 400:
                     raw = (await r.aread()).decode(errors="replace")
                     try:
                         raw = json.loads(raw).get("error", {}).get("message", raw) if raw.startswith("{") else raw
                     except ValueError:
                         pass
-                    raise RuntimeError(f"LM Studio {r.status_code}: {str(raw)[:200]}")
+                    if self.spark and r.status_code in (401, 403):
+                        a.mark_spark_down("key rejected")
+                    raise RuntimeError(f"{'Spark' if self.spark else 'LM Studio'} {r.status_code}: {str(raw)[:200]}")
                 async for line in r.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -468,6 +497,8 @@ class AskSession:
                         continue
                     if chunk.get("error"):
                         raise RuntimeError(str(chunk["error"].get("message", chunk["error"]))[:200])
+                    if self.spark:
+                        a.spark_warm = True
                     for ch in chunk.get("choices", []):
                         d = ch.get("delta") or {}
                         if d.get("reasoning_content") or d.get("reasoning"):
@@ -491,8 +522,8 @@ class AskSession:
         t0 = time.perf_counter()
         qmsg = {"role": "user", "content": question}
         try:
-            if not self.model:
-                await self.prepare()
+            if not self.model or self.spark != await self.app.assist.route():
+                await self.prepare()  # first question, or the Spark came or went since the last one
             self.messages.append(qmsg)
             tools = self.tools.specs()
             for rnd in range(MAX_ROUNDS):
@@ -501,7 +532,17 @@ class AskSession:
                 msgs = self._fit(self.messages, use or [])
                 if last:  # out of tool rounds: answer with what's there
                     msgs = msgs + [{"role": "user", "content": "Answer now with what you found."}]
-                content, calls = await self._complete(msgs, use, emit)
+                try:
+                    content, calls = await self._complete(msgs, use, emit)
+                except SPARK_FAILS:
+                    if not self.spark:
+                        raise
+                    self.app.assist.mark_spark_down()  # left its network: LM Studio answers (unless use = spark,
+                    # where prepare() says the Spark is down instead)
+                    await self.prepare()
+                    extra = msgs[len(self.messages):]  # the "answer now" nudge, if any
+                    msgs = self._fit(self.messages, use or []) + extra
+                    content, calls = await self._complete(msgs, use, emit)
                 content = re.sub(r"(?s)<think>.*?</think>", "", content).strip()
                 if not calls:
                     turn.answer = content

@@ -39,6 +39,9 @@ def _doctor() -> int:
     for acct in cfg.get("imap", []):
         secret = acct.get("secret", f"imap-{acct.get('name', acct['user'])}")
         checks.append((f"imap {acct.get('name', acct['user'])}", bool(get_secret(secret)), f"pixeldeck secret {secret}"))
+    if cfg["sparks"].get("model_url"):
+        name = cfg["sparks"].get("key_secret") or "spark-llm"
+        checks.append(("spark model key", bool(get_secret(name)), f"pixeldeck secret {name}"))
     for name, ok, fix in checks:
         mark = "\033[38;2;76;201;240m✔\033[0m" if ok else "\033[38;2;247;37;133m✖\033[0m"
         print(f" {mark} {name:<18} {'' if ok else fix}")
@@ -56,7 +59,7 @@ def main() -> None:
     login = sub.add_parser("login", help="sign in to a service")
     login.add_argument("service", choices=["outlook"])
     secret = sub.add_parser("secret", help="store a token in the macOS keychain")
-    secret.add_argument("name", help="slack | linear | imap-<name>")
+    secret.add_argument("name", help="slack | linear | imap-<name> | spark-llm")
     args = parser.parse_args()
 
     if args.cmd == "init":

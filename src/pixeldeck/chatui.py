@@ -168,9 +168,15 @@ class AskScreen(Screen[None]):
             self.query_one("#ask-head", Static).update(t)
             return
         t.append(" ✦ ASK · MODEL ", Style(color=px.VOID, bgcolor=px.HOTPINK, bold=True))
-        t.append("  local model · read-only", Style(color=px.DIM))
+        t.append("  Spark model · read-only" if s.spark else "  local model · read-only", Style(color=px.DIM))
         t.append("   ctrl+t → agent", Style(color=px.DIM))
         t.append("\n")
+        bk = self.app.assist.backends()
+        if bk["spark_set"]:  # the same dots as the strip: which server is online, which one answers
+            from .assist import backend_dots
+
+            t.append_text(backend_dots(bk))
+            t.append("   ")
         t.append(s.model or "LM Studio", Style(color=px.INK, bold=True))
         t.append(f"  {s.ctx // 1024}K context", Style(color=px.DIM))
         t.append("   searches: ", Style(color=px.DIM))
@@ -216,7 +222,7 @@ class AskScreen(Screen[None]):
     def _err_text(self, turn: Turn) -> Text:
         msg = turn.error or ""
         if self.mode == "model" and ("connect" in msg.lower() or "connection" in msg.lower()):
-            msg = (f"LM Studio isn't answering at {self.app.assist.url}. Start its server (Developer → Start Server), "
+            msg = (f"LM Studio isn't answering at {self.app.assist.lm_url}. Start its server (Developer → Start Server), "
                    "then ask again.")
         elif msg == "stopped":
             return Text("■ stopped", Style(color=px.DIM))

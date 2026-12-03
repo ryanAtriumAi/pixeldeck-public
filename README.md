@@ -348,6 +348,48 @@ The bottom strip shows Claude Code token use (5 hours, today, 7 days) read from
 `~/.config/pixeldeck/claude-limits.json` and passes the same input to the original command. TURN OFF
 restores it; `settings.json.pixeldeck-bak` is kept as a backup.
 
+## Sparks (GPU boxes on your network)
+
+For NVIDIA DGX Sparks or any Linux GPU box you reach with `ssh <name>` (Tailscale SSH works). Two parts,
+each optional:
+
+- **Stats in the strip.** `◀ ▶` on the Claude block (click either arrow, or press **`v`** on the
+  dashboard) switches it to SPARKS and back; the choice is remembered. Per box: GPU load, temperature
+  and power, unified memory used / total, and the containers running. It reads them with one read-only
+  command (`nvidia-smi`, `free`, `docker ps`) every 20 s, only while the view shows, over one shared SSH
+  connection per box. A box the Mac can't reach costs a 1 s check; with none reachable the block says
+  "not on the network that has them". When Tailscale SSH asks for its browser check, the row says
+  so and a toast shows the sign-in link once (PIXELDECK never opens it for you).
+- **Their model server.** With `model_url` set to an OpenAI-compatible server (vLLM, say), reply
+  suggestions and `?` Ask use it whenever it answers and fall back to LM Studio on this Mac when it
+  doesn't. It's checked once a minute (a 1 s TCP connect, then `/models`), and a call that can't connect
+  retries on LM Studio at once, so leaving or joining that network switches within a minute with no
+  errors and no restart. `l` lists the Spark's model read-only (vLLM can't load or unload) above the
+  LM Studio fallback. Reasoning models are fine: only the answer is ever used; short suggestions ask
+  for no thinking, Ask keeps it (it needs it to call tools, and shows "thinking…" meanwhile). Your own
+  Spark doesn't need `assist.allow_remote`.
+- **Which one.** `use` picks: `auto` (above), `spark` (always the Spark; when it can't be reached,
+  suggestions and Ask say so instead of quietly using LM Studio) or `local` (always LM Studio). A change
+  applies to the next call, no restart.
+- **Status dots.** Wherever the model shows (the strip's LLM block, `l`, Ask, Settings → Sparks) there
+  is one dot per server, `● SPARK  ○ LOCAL`: green online, red offline, amber while the Spark is
+  warming up (its first answer after a start is slow), dim before the first check; the one in use is
+  bright and underlined. They are drawn from the last checks, never a new one.
+
+```toml
+[sparks]
+hosts = ["spark-1", "spark-2"]        # SSH names
+model_url = "http://spark-1:8000/v1"  # "" = LM Studio only
+model = ""                            # "" = the first model it serves
+key_secret = "spark-llm"              # keychain name of the server's API key
+view = "claude"                       # what the block shows; ◀ ▶ / v set it
+use = "auto"                          # auto | spark | local
+```
+
+Store the server's API key with `pixeldeck secret spark-llm` (it never goes in the config). `s` →
+Sparks has the same settings, the two dots, and a CHECK panel: a dot per box (does it answer over
+SSH) and per model server (does it answer, with the key).
+
 ## Spotify
 
 The SYSTEM strip shows what Spotify is playing: the cover as 8×8 pixel art, the track, artist and

@@ -391,7 +391,7 @@ class EnvScreen(ModalScreen[dict | None]):
 SECTIONS = [
     ("profile", "Profile"), ("github", "GitHub"), ("outlook", "Microsoft 365"), ("mail", "Mail filters"), ("imap", "IMAP inboxes"),
     ("apple_mail", "Apple Mail"), ("slack", "Slack"), ("linear", "Linear"), ("claude", "Claude"),
-    ("releases", "Releases"), ("system", "System"), ("assist", "Reply assist"),
+    ("releases", "Releases"), ("system", "System"), ("assist", "Reply assist"), ("sparks", "Sparks"),
 ]
 
 # what "reset section" clears, so built-in defaults apply again
@@ -408,6 +408,7 @@ RESET = {
     "releases": ["refresh.releases"],
     "system": ["system.docker", "system.meters", "refresh.repos", "ui.popups"],
     "assist": ["assist.url", "assist.model", "assist.tone", "assist.name", "assist.domain"],
+    "sparks": ["sparks.hosts", "sparks.model_url", "sparks.model", "sparks.key_secret", "sparks.view", "sparks.use"],
 }
 
 
@@ -477,6 +478,11 @@ class SettingsScreen(Screen):
             elif key == "assist":
                 on_ = bool(get_value("assist.enabled"))
                 note = (get_value("assist.model") or "auto model") if on_ else "off"
+            elif key == "sparks":
+                hosts = get_value("sparks.hosts") or []
+                on_ = bool(hosts or get_value("sparks.model_url"))
+                note = (f"{len(hosts)} hosts · model {get_value('sparks.use') if get_value('sparks.model_url') else 'off'}"
+                        if on_ else "not set up")
             else:
                 on_, note = status(key)
             t = Text(no_wrap=True, overflow="ellipsis")
@@ -968,11 +974,116 @@ class SettingsScreen(Screen):
     def _assist(self):
         from .assist import Assist
 
-        a = Assist(get_value("assist") or {})
+        a = Assist(get_value("assist") or {}, get_value("sparks") or {})
         own = getattr(self.app, "assist", None)
         if own:
             a.identity = dict(own.identity)
+            a.adopt(own)
         return a
+
+    def _form_sparks(self) -> list[Widget]:
+        return [
+            Sub("STATS IN THE STRIP"),
+            TagField("sparks.hosts", "HOSTS", "SSH names (as `ssh <name>` reaches them); the strip's Claude block "
+                     "switches to them with ◀ ▶ or v", "spark-1"),
+            ChoiceField("sparks.view", "STRIP SHOWS", [("claude", "Claude usage"), ("sparks", "the Sparks")]),
+            Sub("MODEL SERVER"),
+            ChoiceField("sparks.use", "REPLIES AND ASK USE", [
+                ("auto", "auto: the Spark when it answers, else LM Studio"),
+                ("spark", "always the Spark (says so when it can't be reached)"),
+                ("local", "always LM Studio on this Mac")]),
+            Static(self._dots_text(), id="sp-dots", classes="st-status"),
+            TextField("sparks.model_url", "SERVER", "OpenAI-compatible (vLLM); while it answers, replies and Ask use "
+                      "it instead of LM Studio · empty = off", "http://spark-1:8000/v1", check=_url),
+            TextField("sparks.model", "MODEL", "empty = the first one it serves", "served model name"),
+            TextField("sparks.key_secret", "KEY NAME", "the server's API key lives in the keychain under this "
+                      "name: pixeldeck secret spark-llm", "spark-llm"),
+            Actions(Button("CHECK NOW", id="sp-check", variant="primary")),
+            Static(_txt("Only read-only commands run on the hosts: nvidia-smi, free and docker ps, over one "
+                        "shared SSH connection. Off their network everything falls back to LM Studio quietly.",
+                        px.DIM)),
+        ]
+
+    @on(Button.Pressed, "#sp-check")
+    def _sp_check(self) -> None:
+        self.run_worker(self._side("sparks"), exclusive=True, group="side")
+
+    def _dots_text(self, a=None) -> Text:
+        """The two model servers' dots, from what's already known (the CHECK panel refreshes them)."""
+        from .assist import backend_dots
+
+        a = a or self._assist()
+        t = Text("  ")
+        t.append_text(backend_dots(a.backends()))
+        t.append("   bright = in use · green online · red offline · amber warming up", Style(color=px.DIM))
+        return t
+
+    def _sp_dots(self, a) -> None:
+        try:
+            self.query_one("#sp-dots", Static).update(self._dots_text(a))
+        except Exception:
+            pass  # left the section meanwhile
+
+    async def _sparks_side(self) -> Text:
+        """Does each host answer over SSH, and does the model server answer /models with the key?"""
+        from .sources.sparks import poll_all
+
+        side = Text()
+        hosts = [str(h) for h in get_value("sparks.hosts") or []]
+        url = str(get_value("sparks.model_url") or "")
+        if not hosts and not url:
+            return _bad("nothing set up yet")
+        if self.section == "sparks":
+            self._side_text(Text.assemble(("CHECK\n", Style(color=px.CYAN, bold=True)), _busy("asking the Sparks…")))
+        from .assist import dot
+
+        a = self._assist()
+
+        async def lm() -> None:
+            try:
+                await a.catalog()
+                a.lm_up = True
+            except Exception:
+                a.lm_up = False
+
+        stats, *_ = await asyncio.gather(poll_all(hosts), a.probe_spark() if url else asyncio.sleep(0), lm())
+        self._sp_dots(a)
+        own = getattr(self.app, "assist", None)
+        if own is not None and own.spark_url == a.spark_url:  # share what we just learned with the dashboard
+            own.spark_up, own.spark_note, own.spark_models = a.spark_up, a.spark_note, a.spark_models
+        side.append("HOSTS\n", Style(color=px.HOTPINK, bold=True))
+        for st in stats:
+            glyph, color = dot(True if st.state == "ok" else False if st.state in ("down", "error") else None,
+                               warming=st.state == "check")
+            side.append(f"{glyph} ", Style(color=color, bold=True))
+            side.append(st.host, Style(color=px.INK, bold=True))
+            if st.state == "ok":
+                gib = 1024 ** 3
+                bits = [st.gpu or "GPU ?", f"{(st.mem_used or 0) / gib:.0f}/{(st.mem_total or 0) / gib:.0f}G"
+                        if st.mem_total else "", f"{len(st.containers)} containers"]
+                side.append(f"  answers · {st.secs:.1f}s\n", Style(color=px.INK))
+                side.append("  " + " · ".join(b for b in bits if b) + "\n", Style(color=px.DIM))
+            elif st.state == "check":
+                side.append("  Tailscale SSH sign-in needed\n", Style(color=px.YELLOW))
+                if st.check_url:
+                    side.append(f"  open {st.check_url}\n", Style(color=px.YELLOW))
+            else:
+                side.append(f"  {st.note}\n", Style(color=px.RED if st.state == "error" else px.DIM))
+        if url:
+            side.append("\nMODEL SERVERS\n", Style(color=px.HOTPINK, bold=True))
+            bk = a.backends()
+            for key, label, what in (("spark", "SPARK", f"answers · {a.spark_model}" if a.spark_up else a.spark_note),
+                                     ("local", "LOCAL", "LM Studio answers" if a.lm_up else "LM Studio off")):
+                glyph, color = dot(bk[key])
+                side.append(f"{glyph} ", Style(color=color, bold=True))
+                side.append(f"{label} ", Style(color=px.INK, bold=bk["active"] == key))
+                side.append(what + (" · in use" if bk["active"] == key else "") + "\n",
+                            Style(color=px.INK if bk["active"] == key else px.DIM))
+            key = await a._spark_key()
+            side.append(f"\nkey ({a.spark_key_name}): {'set' if key else 'not set'}", Style(color=px.INK))
+            if not key:
+                side.append(f"\npixeldeck secret {a.spark_key_name}", Style(color=px.DIM))
+        return side
 
     @on(Button.Pressed, "#as-test")
     def _as_test(self) -> None:
@@ -1124,6 +1235,8 @@ class SettingsScreen(Screen):
                 except Exception as exc:
                     side.append_text(_bad(f"no server at {a.url}: {type(exc).__name__}"))
                     side.append("\n\nstart LM Studio's server (Developer → Start Server)", Style(color=px.DIM))
+            elif key == "sparks":
+                side.append_text(await self._sparks_side())
             elif key in ("imap", "apple_mail"):
                 ok, note = status(key)
                 side.append_text(_ok(note) if ok else _bad(note))

@@ -1,4 +1,7 @@
-"""Pick, load and unload the LM Studio model that writes reply suggestions."""
+"""Pick, load and unload the LM Studio model that writes reply suggestions.
+
+While a Spark's model server answers ([sparks] model_url), it writes them instead: its model is listed
+read-only at the top (vLLM serves one fixed model), and LM Studio below stays the fallback."""
 
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ ModelScreen > Vertical {{ width: 96; max-width: 95%; height: auto; max-height: 8
 #llm-list:focus > .option-list--option-highlighted {{ background: $pd-focus; }}
 #llm-free {{ background: $pd-deep; border: none; }}
 #llm-status {{ height: auto; margin-top: 1; }}
+#llm-spark {{ height: auto; margin-top: 1; }}
 """
 
 
@@ -50,6 +54,7 @@ class ModelScreen(ModalScreen[bool]):
             box.border_title = " ◆ REPLY MODEL · LM STUDIO "
             yield Static(Text("Enter loads the model and makes it the one that writes suggestions · "
                               "u unloads it · U unloads everything · esc closes", Style(color=px.DIM)))
+            yield Static("", id="llm-spark")
             yield OptionList(id="llm-list")
             yield Checkbox("unload other models when loading (frees memory)", value=True, id="llm-free")
             yield Static("", id="llm-status")
@@ -62,16 +67,59 @@ class ModelScreen(ModalScreen[bool]):
         text = text if isinstance(text, Text) else Text(text, Style(color=color or px.INK))
         self.query_one("#llm-status", Static).update(text)
 
+    def _spark(self) -> None:
+        """One line per model server at the top: its dot, online or not, and which one is in use."""
+        from .assist import dot
+
+        a = self.app.assist
+        bk = a.backends()
+        box = self.query_one("#llm-spark", Static)
+        box.display = bool(a.spark_url)
+        self.query_one(Vertical).border_title = (" ◆ REPLY MODEL · SPARK + LM STUDIO " if a.spark_url
+                                                 else " ◆ REPLY MODEL · LM STUDIO ")
+        if not a.spark_url:
+            return
+        t = Text()
+        rows = [("spark", "SPARK", f"online · {a.spark_model}" + (f" · {a.spark_ctx // 1024}K context" if a.spark_ctx else "")
+                 if bk["spark"] else f"offline · {bk['note'] or 'not checked yet'}"),
+                ("local", "LOCAL", f"LM Studio {'online' if bk['local'] else 'offline' if bk['local'] is False else '…'}")]
+        for key, label, what in rows:
+            glyph, color = dot(bk[key], key == "spark" and bk["warming"])
+            on = bk["active"] == key
+            t.append(f" {glyph} ", Style(color=color, bold=True))
+            t.append(f"{label:<6}", Style(color=px.INK if on else px.DIM, bold=on))
+            t.append(f" {what:<52}", Style(color=px.INK if on else px.DIM))
+            if on:
+                t.append(" ◆ IN USE ", Style(color=px.VOID, bgcolor=px.HOTPINK, bold=True))
+            elif bk["use"] != "auto":
+                t.append(f" not used (use = {bk['use']})", Style(color=px.DIM))
+            else:
+                t.append(" fallback" if key == "local" else " standby", Style(color=px.DIM))
+            t.append("\n")
+        t.append("The Spark serves one fixed model (nothing to load there); Enter below loads LM Studio models. "
+                 "Settings → Sparks picks auto / spark / local.", Style(color=px.DIM))
+        box.update(t)
+
     @work(exclusive=True, group="list")
     async def action_refresh(self) -> None:
         assist = self.app.assist
         try:
+            await assist.route()  # checks the Spark once if nothing has yet
+        except Exception:
+            pass  # use = spark and it's down: the top line says so
+        on = assist.backends()["active"] == "spark"  # the Spark writes replies (or must, with use = spark)
+        try:
             self.models = await assist.catalog()
+            assist.lm_up = True
         except Exception as exc:
-            self._status(f"✖ LM Studio isn't answering at {assist.api_root} ({type(exc).__name__}). "
-                         "Start its server: Developer → Start Server.", px.RED)
+            assist.lm_up = False
+            self._spark()
+            self._status(f"{'○ ' if on else '✖ '}LM Studio isn't answering at {assist.api_root} "
+                         f"({type(exc).__name__}). Start its server: Developer → Start Server.",
+                         px.YELLOW if on else px.RED)
             return
-        current = assist.model or await assist.pick_model()
+        self._spark()
+        current = assist.model if on else (assist.model or await assist.pick_model())  # pick_model() names the Spark's
         lst = self.query_one("#llm-list", OptionList)
         keep = lst.highlighted
         opts = []
@@ -82,7 +130,7 @@ class ModelScreen(ModalScreen[bool]):
             t.append(f"{m['name'][:38]:<38}", Style(color=px.INK, bold=m["key"] == current))
             t.append(f" {m['params']:>5} {str(m['quant'] or ''):<6} {m['size_gb']:5.1f} GB", Style(color=px.DIM))
             if m["key"] == current:
-                t.append("  ◆ REPLIES", Style(color=px.VOID, bgcolor=px.HOTPINK, bold=True))
+                t.append(("  ◆ FALLBACK" if assist.use == "auto" else "  ◆ UNUSED") if on else "  ◆ REPLIES", Style(color=px.VOID, bgcolor=px.HOTPINK, bold=True))
             opts.append(Option(t, id=m["key"]))
         lst.set_options(opts)
         if keep is not None and keep < len(opts):
@@ -93,8 +141,10 @@ class ModelScreen(ModalScreen[bool]):
         loaded = [m for m in self.models if m["instances"]]
         mem = sum(m["size_gb"] for m in loaded)
         note, self._note = self._note, ""
-        self._status(f"{note + '   ' if note else ''}{len(loaded)} loaded ({mem:.1f} GB) · replies use {current or 'auto'}",
-                     px.CYAN)
+        uses = (f"replies use the Spark ({assist.spark_model or assist.spark_note or '?'})"
+                + (f", fallback {current or 'auto'}" if assist.use == "auto" else "")) if on \
+            else f"replies use {current or 'auto'}"
+        self._status(f"{note + '   ' if note else ''}{len(loaded)} loaded ({mem:.1f} GB) · {uses}", px.CYAN)
 
     @on(OptionList.OptionSelected, "#llm-list")
     def _pick(self, e: OptionList.OptionSelected) -> None:
