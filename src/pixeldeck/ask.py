@@ -376,6 +376,9 @@ class AskSession:
         self.ctx = 8192
         self.model = ""
         self.spark = False  # which server this conversation is on (prepare() again when it changes)
+        # On the Spark: think before each step (slow, ~10-60 s a question) or not (fast, ~3 s). Without
+        # thinking the model won't reach for a tool by itself, so the first step of a question must search.
+        self.think = False
 
     # model + context ---------------------------------------------------------------
 
@@ -420,7 +423,7 @@ class AskSession:
 
     @property
     def max_tokens(self) -> int:
-        return ANSWER_TOKENS + THINK_TOKENS if self.spark else ANSWER_TOKENS
+        return ANSWER_TOKENS + THINK_TOKENS if self.spark and self.think else ANSWER_TOKENS
 
     def _budget_chars(self) -> int:
         return int((self.ctx - self.max_tokens - 150) * 3.0)
@@ -453,22 +456,28 @@ class AskSession:
 
     # streaming one model call -----------------------------------------------------------
 
-    async def _complete(self, messages: list[dict], tools: list[dict] | None, emit: Event) -> tuple[str, list[dict]]:
+    async def _complete(self, messages: list[dict], tools: list[dict] | None, emit: Event,
+                        first: bool = False) -> tuple[str, list[dict]]:
         a = self.app.assist
         if not self.spark:
             return await self._stream(messages, tools, emit)
         a.spark_inflight = time.monotonic()  # the strip's dot turns amber if the server is still warming up
         try:
-            return await self._stream(messages, tools, emit)
+            return await self._stream(messages, tools, emit, first)
         finally:
             a.spark_inflight = None
 
-    async def _stream(self, messages: list[dict], tools: list[dict] | None, emit: Event) -> tuple[str, list[dict]]:
+    async def _stream(self, messages: list[dict], tools: list[dict] | None, emit: Event,
+                      first: bool = False) -> tuple[str, list[dict]]:
         a = self.app.assist
         body = {"model": self.model, "messages": [{"role": "system", "content": self.system()}, *messages],
                 "temperature": 0.2, "max_tokens": self.max_tokens, "stream": True}
         if not self.spark:
-            body["reasoning_effort"] = "low"  # the Spark thinks as it likes; only its content is shown
+            body["reasoning_effort"] = "low"  # LM Studio models: keep the thinking short
+        elif not self.think:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+            if tools and first:
+                body["tool_choice"] = "required"  # look before answering: it won't decide to on its own
         if tools:
             body["tools"] = tools
         content, calls = "", {}
@@ -526,6 +535,7 @@ class AskSession:
                 await self.prepare()  # first question, or the Spark came or went since the last one
             self.messages.append(qmsg)
             tools = self.tools.specs()
+            look = len(question.split()) > 3  # a real question: its first step searches ("hi" just answers)
             for rnd in range(MAX_ROUNDS):
                 last = rnd == MAX_ROUNDS - 1
                 use = None if last else tools
@@ -533,7 +543,7 @@ class AskSession:
                 if last:  # out of tool rounds: answer with what's there
                     msgs = msgs + [{"role": "user", "content": "Answer now with what you found."}]
                 try:
-                    content, calls = await self._complete(msgs, use, emit)
+                    content, calls = await self._complete(msgs, use, emit, first=look and rnd == 0)
                 except SPARK_FAILS:
                     if not self.spark:
                         raise
@@ -542,7 +552,7 @@ class AskSession:
                     await self.prepare()
                     extra = msgs[len(self.messages):]  # the "answer now" nudge, if any
                     msgs = self._fit(self.messages, use or []) + extra
-                    content, calls = await self._complete(msgs, use, emit)
+                    content, calls = await self._complete(msgs, use, emit, first=look and rnd == 0)
                 content = re.sub(r"(?s)<think>.*?</think>", "", content).strip()
                 if not calls:
                     turn.answer = content

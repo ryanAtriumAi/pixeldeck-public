@@ -55,6 +55,8 @@ HELLO_MODEL = (
     "which PRs touch RBAC? · when am I meeting Dana? · what's on staging vs prod?\n"
     "Enter asks · ↓ sources · click [s3] to open a source · ctrl+n new chat · ctrl+y copy answer · "
     "esc stops an answer, then closes. Read-only: it never sends or changes anything.\n"
+    "/model lists the models and switches (/model spark · /model local · /model auto · /model <name>) · "
+    "/think turns the Spark's thinking on for hard questions (slower) · "
     "ctrl+t asks your agent (Hermes) instead."
 )
 
@@ -67,7 +69,7 @@ HELLO_AGENT = (
     "ctrl+t back to the local model."
 )
 HELLO = {"model": HELLO_MODEL, "agent": HELLO_AGENT}
-PLACEHOLDER = {"model": "ask about your PRs, mail, Slack, tickets, meetings, deploys…",
+PLACEHOLDER = {"model": "ask about your PRs, mail, Slack, tickets, meetings, deploys…   (/model to switch)",
                "agent": "ask your agent…"}
 
 
@@ -109,6 +111,7 @@ class AskScreen(Screen[None]):
         self._load_mode()
         self.set_interval(0.15, self._flush)
         self.set_interval(0.5, self._tick)
+        self.set_interval(15, self._recheck)  # follows the Spark coming and going while the chat is open
 
     def _load_mode(self) -> None:
         """Show the current mode's conversation (each mode keeps its own)."""
@@ -131,8 +134,8 @@ class AskScreen(Screen[None]):
             self._show_sources(self.session.turns[-1])
         self.call_after_refresh(log.scroll_end, animate=False)
         q.focus()
-        if not self.session.model:
-            self.run_worker(self._prepare(), group="ask-prep")
+        if self.mode == "model" or not self.session.model:
+            self.run_worker(self._prepare(), group="ask-prep", exclusive=True)
 
     def action_mode(self) -> None:
         if self.busy:
@@ -148,11 +151,20 @@ class AskScreen(Screen[None]):
         return True
 
     async def _prepare(self) -> None:
+        """Pick the server again when it isn't the one in use: the Spark may have come or gone (or been set
+        up) since this chat last looked, and the header should say who answers before you ask."""
+        s = self.session
         try:
-            await self.session.prepare()
+            if self.mode != "model" or not s.model or s.spark != await self.app.assist.route():
+                await s.prepare()
         except Exception:
             pass  # the first question reports it
-        self._head()
+        if self.is_attached:
+            self._head()
+
+    def _recheck(self) -> None:
+        if self.mode == "model" and not self.busy:
+            self.run_worker(self._prepare(), group="ask-prep", exclusive=True)
 
     def _head(self) -> None:
         s = self.session
@@ -169,6 +181,8 @@ class AskScreen(Screen[None]):
             return
         t.append(" ✦ ASK · MODEL ", Style(color=px.VOID, bgcolor=px.HOTPINK, bold=True))
         t.append("  Spark model · read-only" if s.spark else "  local model · read-only", Style(color=px.DIM))
+        if s.spark:
+            t.append(f"   thinking {'on' if s.think else 'off'} (/think)", Style(color=px.DIM))
         t.append("   ctrl+t → agent", Style(color=px.DIM))
         t.append("\n")
         bk = self.app.assist.backends()
@@ -235,6 +249,13 @@ class AskScreen(Screen[None]):
             return
         q = e.value.strip()
         if not q:
+            return
+        if q.startswith("/") and self.mode == "model":
+            if self.busy:
+                self.notify("still answering · esc stops it", timeout=3)
+                return
+            e.input.value = ""
+            self.run_worker(self._command(q), group="ask-cmd", exclusive=True, exit_on_error=False)
             return
         if self.busy:
             self.notify("still answering · esc stops it", timeout=3)
@@ -418,6 +439,134 @@ class AskScreen(Screen[None]):
             return
         subprocess.run(["pbcopy"], input=done[-1].answer.encode())
         self.notify("answer copied", timeout=2)
+
+    # slash commands -----------------------------------------------------------------
+
+    def _note(self, text: Text) -> None:
+        """A line from PIXELDECK itself in the chat (command output), not a question or an answer."""
+        for hello in self.query(".hello"):
+            hello.remove()
+        log = self.query_one("#ask-log", VerticalScroll)
+        log.mount(Static(text, classes="hello"))
+        log.scroll_end(animate=False)
+
+    async def _command(self, line: str) -> None:
+        """/model lists what can answer; /model spark | local | auto picks the server (the same setting as
+        Settings → Sparks); /model <name> picks a model by (part of) its name; /new starts over."""
+        a = self.app.assist
+        cmd, _, arg = line[1:].strip().partition(" ")
+        cmd, arg = cmd.lower(), arg.strip()
+        if cmd in ("new", "clear"):
+            self.action_new()
+            return
+        if cmd == "think":
+            s = self.session
+            s.think = {"on": True, "off": False}.get(arg.lower(), not s.think)
+            t = Text()
+            t.append("✔ ", Style(color=px.GREEN, bold=True))
+            if s.think:
+                t.append("thinking on", Style(color=px.INK, bold=True))
+                t.append("  · slower (10-60 s on the Spark), better at questions that need several searches · "
+                         "/think off for fast answers", Style(color=px.DIM))
+            else:
+                t.append("thinking off", Style(color=px.INK, bold=True))
+                t.append("  · fast (a few seconds): it searches once or twice, then answers · /think for hard ones",
+                         Style(color=px.DIM))
+            self._note(t)
+            self._head()
+            return
+        if cmd not in ("model", "models", "m"):
+            self._note(Text(f"/{cmd}? Commands: /model (list) · /model spark | local | auto | <name> · "
+                            "/think (on / off) · /new",
+                            Style(color=px.YELLOW)))
+            return
+        try:
+            local = [m["key"] for m in await a.catalog()]
+        except Exception:
+            local = []  # LM Studio isn't running: only the Spark can be picked
+        spark = [m["id"] for m in a.spark_models]
+        if not arg:
+            self._note(self._models_text(spark, local))
+            return
+        want = arg.lower()
+        if want in ("spark", "local", "auto"):
+            self._set_use(want)
+        else:
+            hits_s = [m for m in spark if want in m.lower()]
+            hits_l = [m for m in local if want in m.lower()]
+            exact = [m for m in spark + local if m.lower() == want]
+            pick = exact[0] if exact else (hits_s + hits_l)[0] if len(hits_s + hits_l) == 1 else None
+            if pick is None:
+                found = hits_s + hits_l
+                msg = (f"more than one model matches “{arg}”: {', '.join(found[:6])}" if found
+                       else f"no model matches “{arg}” · /model lists them")
+                self._note(Text(msg, Style(color=px.YELLOW)))
+                return
+            if pick in spark:
+                self._set_use("spark")
+            else:
+                from .config import set_value
+
+                a.model = pick
+                try:
+                    set_value("assist.model", pick)  # the same as choosing it with l on the dashboard
+                    self.app._cfg_mtime = self.app._config_mtime()
+                except Exception:
+                    pass
+                self._set_use("local")
+        self.session.model = ""  # pick the server and model again for the next question
+        await self._prepare()
+        s = self.session
+        t = Text()
+        t.append("✔ ", Style(color=px.GREEN, bold=True))
+        t.append(f"answering with {s.model or '?'}", Style(color=px.INK, bold=True))
+        t.append(f"  on {'the Spark' if s.spark else 'LM Studio'}", Style(color=px.DIM))
+        if not s.spark and a.use == "local" and spark:
+            t.append("  · /model auto goes back to the Spark when it's reachable", Style(color=px.DIM))
+        self._note(t)
+
+    def _set_use(self, use: str) -> None:
+        """Where replies and Ask run: the same setting as Settings → Sparks, saved without a re-sync."""
+        from .config import set_value
+
+        a = self.app.assist
+        a.use = use
+        self.app.cfg.setdefault("sparks", {})["use"] = use
+        try:
+            set_value("sparks.use", use)
+            self.app._cfg_mtime = self.app._config_mtime()  # our own write: no "config changed" re-sync
+        except Exception:
+            pass  # still switched for this run
+        self.app.refresh_llm()
+
+    def _models_text(self, spark: list[str], local: list[str]) -> Text:
+        a, s = self.app.assist, self.session
+        t = Text()
+        t.append(f"MODELS  ·  use = {a.use}\n", Style(color=px.CYAN, bold=True))
+        up = a.spark_up is True
+        t.append("● " if up else "○ ", Style(color=px.GREEN if up else px.RED))
+        t.append("SPARK  ", Style(color=px.INK, bold=True))
+        if not a.spark_url:
+            t.append("not set up (Settings → Sparks)\n", Style(color=px.DIM))
+        elif not spark:
+            t.append(f"{a.spark_note or 'not checked yet'}\n", Style(color=px.DIM))
+        else:
+            for m in spark:
+                on = s.spark and s.model == m
+                t.append(f"{'▶ ' if on else ''}{m}  ", Style(color=px.HOTPINK if on else px.INK, bold=on))
+            t.append("\n")
+        t.append("● " if local else "○ ", Style(color=px.GREEN if local else px.RED))
+        t.append("LOCAL  ", Style(color=px.INK, bold=True))
+        if not local:
+            t.append("LM Studio isn't answering\n", Style(color=px.DIM))
+        else:
+            t.append("\n")
+            for m in local:
+                on = not s.spark and s.model == m
+                t.append(f"  {'▶ ' if on else '  '}{m}\n", Style(color=px.HOTPINK if on else px.INK, bold=on))
+        t.append("/model spark · /model local · /model auto · /model <part of a name> · "
+                 f"/think ({'on' if s.think else 'off'} now)", Style(color=px.DIM))
+        return t
 
     def action_new(self) -> None:
         if self.busy:

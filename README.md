@@ -232,6 +232,13 @@ touch RBAC?", "when am I meeting Dana?". The model searches for itself, then ans
 - **Slack** (`from:@name`, `in:#channel`, `after:` work) and **Linear**;
 - **read**: opens any hit in full (an email body, a ticket with comments, a PR, a Slack thread).
 
+Slash commands in the chat box: `/model` lists what can answer (the Spark's model and LM Studio's) and
+which one is in use; `/model spark`, `/model local` and `/model auto` choose where Ask and reply assist
+run (the same setting as Settings → Sparks); `/model <part of a name>` picks a model; `/new` starts over.
+On the Spark, Ask answers without thinking by default (a few seconds: the first step of a question
+always searches, because without thinking the model won't decide to on its own); `/think` turns thinking
+on for questions that need several searches (slower, 10–60 s), `/think off` goes back.
+
 You see each search as it runs (⌕ Slack "staging deploy" · 12 hits), then the answer as it's written.
 Every fact is cited like `[s3]`: click it, or press `↓` and Enter in SOURCES, to open that item in the
 app (`ctrl+b` opens it in the browser). `esc` stops an answer, then closes; the chat is still there

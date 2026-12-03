@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.1 (2026-12-03)
+
+- **Ask follows the Spark:** the chat picks its model server again every time it opens and every 15 s while
+  open, so it switches to the Spark (or back to LM Studio) without starting a new chat. Before, a chat set up
+  on LM Studio stayed there.
+- **Fast answers on the Spark:** Ask runs the Spark's model without thinking by default and makes the first
+  step of a question a search: about 3 s a question instead of 30–80 s. `/think` turns thinking on for hard
+  questions.
+- **Slash commands in Ask:** `/model` (list), `/model spark | local | auto`, `/model <name>`, `/think`, `/new`.
+
 ## 0.5.0 (2026-12-03)
 
 - **Sparks:** `◀ ▶` on the strip's Claude block (or `v`) switches it to your GPU boxes (DGX Sparks or
